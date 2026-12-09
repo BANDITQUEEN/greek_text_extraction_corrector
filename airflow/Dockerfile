@@ -10,6 +10,10 @@ COPY --from=ghcr.io/astral-sh/uv:0.13.6 /uv /usr/local/bin/uv
 USER root
 RUN install -d -o airflow -g root /opt/corrector
 USER airflow
+# DuckDB is used by the Airflow tasks.
+RUN pip install --no-cache-dir \
+    "apache-airflow==${AIRFLOW_VERSION}" \
+    "duckdb==2.0.1"
 WORKDIR /opt/corrector
 
 COPY --chown=airflow:root pyproject.toml uv.lock .python-version README.md LICENSE lexicon_filter.py ./
