@@ -11,6 +11,7 @@ INPUT_DIR = Path("/opt/airflow/raw")
 LEXICON_DIR = DATA_DIR / "lexicons"
 BATCHES_DIR = DATA_DIR / "batches"
 RUNS_DIR = DATA_DIR / "runs"
+WAREHOUSE_PATH = DATA_DIR / "warehouse.duckdb"
 CORRECTOR_BIN = Path("/opt/corrector/.venv/bin")
 CHECK_SCRIPT = "/opt/corrector/scripts/check_no_deletion.py"
 
@@ -90,11 +91,76 @@ def correct_corpus():
             "--corrected-dir", corrected_dir,
         )
 
+    @task(max_active_tis_per_dag=1)
+    def load(
+        files_from: str,
+        corrected_dir: str,
+        *,
+        run_id: str,
+    ) -> dict[str, int]:
+        import duckdb
+
+        batch_id = Path(files_from).stem
+        output_dir = Path(corrected_dir).parent
+        counts = {}
+
+        with duckdb.connect(str(WAREHOUSE_PATH)) as con:
+            con.begin()
+            try:
+                for table in ("corrections", "unresolved"):
+                    csv_path = output_dir / f"lexicon_{table}.csv"
+
+                    con.execute(
+                        f"""
+                        CREATE TABLE IF NOT EXISTS {table} AS
+                        SELECT ?::VARCHAR AS run_id, ?::VARCHAR AS batch_id, *
+                        FROM read_csv(
+                            ?, header=true, all_varchar=true, delim=','
+                        )
+                        LIMIT 0
+                        """,
+                        [run_id, batch_id, str(csv_path)],
+                    )
+
+                    con.execute(
+                        f"DELETE FROM {table} WHERE run_id = ? AND batch_id = ?",
+                        [run_id, batch_id],
+                    )
+
+                    con.execute(
+                        f"""
+                        INSERT INTO {table}
+                        SELECT ?::VARCHAR, ?::VARCHAR, *
+                        FROM read_csv(
+                            ?, header=true, all_varchar=true, delim=','
+                        )
+                        """,
+                        [run_id, batch_id, str(csv_path)],
+                    )
+
+                    counts[table] = con.execute(
+                        f"""
+                        SELECT count(*) FROM {table}
+                        WHERE run_id = ? AND batch_id = ?
+                        """,
+                        [run_id, batch_id],
+                    ).fetchall()[0][0]
+
+                con.commit()
+            except Exception:
+                con.rollback()
+                raise
+
+        print(f"{batch_id}: {counts}")
+        return counts
+
     @task_group
     def process_batch(files_from: str):
-        check_no_deletion(files_from, correct(files_from))
+        corrected_dir = correct(files_from)
+        checked = check_no_deletion(files_from, corrected_dir)
+        loaded = load(files_from, corrected_dir)
 
+        checked >> loaded
     process_batch.expand(files_from=plan_batches())
-
 
 correct_corpus()
